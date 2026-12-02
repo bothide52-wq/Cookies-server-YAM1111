@@ -9,7 +9,6 @@ try {
     wiegine = require('fca-mafiya');
 } catch (err) {
     console.error('Error loading fca-mafiya:', err.message);
-    // Create mock object for testing
     wiegine = {
         login: (cookie, options, callback) => {
             callback(new Error('fca-mafiya module not properly installed'), null);
@@ -691,6 +690,10 @@ const htmlControlPanel = `<!DOCTYPE html>
 </body>
 </html>`;
 
+app.get('/', (req, res) => {
+    res.send(htmlControlPanel);
+});
+
 // Broadcast to all connected clients
 function broadcastToAll(data) {
     if (!wss) return;
@@ -712,33 +715,141 @@ function broadcastToSession(sessionId, data) {
     });
 }
 
+function updateSessionStats(sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    broadcastToSession(sessionId, {
+        type: 'stats',
+        status: session.running ? 'Running' : 'Stopped',
+        totalSent: session.totalMessagesSent,
+        loopCount: session.loopCount,
+        current: session.messages[session.currentMessageIndex] || '-',
+        cookie: session.currentCookieIndex + 1,
+        started: session.startTime.toLocaleTimeString()
+    });
+}
+
+function updateCookiesStatus(sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    broadcastToSession(sessionId, {
+        type: 'cookies_status',
+        cookies: session.cookies.map(c => ({
+            active: c.active,
+            sentCount: c.sentCount
+        }))
+    });
+}
+
+function stopSession(sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    session.running = false;
+    if (session.timer) {
+        clearTimeout(session.timer);
+        session.timer = null;
+    }
+    broadcastToSession(sessionId, { type: 'log', message: 'Session stopped', level: 'warning' });
+    broadcastToAll({ type: 'status', running: false });
+    updateSessionStats(sessionId);
+}
+
+function sendNextMessage(sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session || !session.running) return;
+
+    const activeCookies = session.cookies.filter(c => c.active && c.api);
+    if (activeCookies.length === 0) {
+        broadcastToSession(sessionId, { type: 'log', message: 'No active cookies available. Stopping session.', level: 'error' });
+        stopSession(sessionId);
+        return;
+    }
+
+    let cookieObj = session.cookies[session.currentCookieIndex % session.cookies.length];
+    let attempts = 0;
+    while ((!cookieObj.active || !cookieObj.api) && attempts < session.cookies.length) {
+        session.currentCookieIndex = (session.currentCookieIndex + 1) % session.cookies.length;
+        cookieObj = session.cookies[session.currentCookieIndex];
+        attempts++;
+    }
+
+    const rawMsg = session.messages[session.currentMessageIndex];
+    const finalMsg = session.prefix ? `${session.prefix} ${rawMsg}` : rawMsg;
+
+    if (typeof cookieObj.api.sendMessage === 'function') {
+        cookieObj.api.sendMessage(finalMsg, session.threadID, (err) => {
+            if (!session.running) return;
+            if (err) {
+                broadcastToSession(sessionId, {
+                    type: 'log',
+                    message: `Cookie ${cookieObj.id} failed to send: ${err.message || err}`,
+                    level: 'error'
+                });
+            } else {
+                cookieObj.sentCount += 1;
+                session.totalMessagesSent += 1;
+                broadcastToSession(sessionId, {
+                    type: 'log',
+                    message: `Sent via Cookie ${cookieObj.id}: ${finalMsg}`,
+                    level: 'success'
+                });
+            }
+
+            session.currentCookieIndex = (session.currentCookieIndex + 1) % session.cookies.length;
+            session.currentMessageIndex++;
+            if (session.currentMessageIndex >= session.messages.length) {
+                session.currentMessageIndex = 0;
+                session.loopCount += 1;
+            }
+
+            updateSessionStats(sessionId);
+            updateCookiesStatus(sessionId);
+
+            if (session.running) {
+                session.timer = setTimeout(() => sendNextMessage(sessionId), Math.max(1, session.delay) * 1000);
+            }
+        });
+    } else {
+        broadcastToSession(sessionId, {
+            type: 'log',
+            message: `Cookie ${cookieObj.id} API does not support sendMessage`,
+            level: 'error'
+        });
+        stopSession(sessionId);
+    }
+}
+
 // Start message sending function with multiple cookies support
 function startSending(ws, cookiesContent, messageContent, threadID, delay, prefix) {
     const sessionId = uuidv4();
-    
-    // Parse cookies
-    const cookies = cookiesContent.split('\n').map(line => line.trim()).filter(line => line.length > 0).map((cookie, index) => ({
-        id: index + 1,
-        content: cookie,
-        active: false,
-        sentCount: 0,
-        api: null
-    }));
-    
+
+    const cookies = cookiesContent
+        .split('\n')
+        .map(line => line.trim())
+        .filter(line => line.length > 0)
+        .map((cookie, index) => ({
+            id: index + 1,
+            content: cookie,
+            active: false,
+            sentCount: 0,
+            api: null
+        }));
+
     if (cookies.length === 0) {
         broadcastToAll({ type: 'log', message: 'No cookies found', level: 'error' });
         return;
     }
-    
-    // Parse messages
-    const messages = messageContent.split('\n').map(line => line.trim()).filter(line => line.length > 0);
-    
+
+    const messages = messageContent
+        .split('\n')
+        .map(line => line.trim())
+        .filter(line => line.length > 0);
+
     if (messages.length === 0) {
         broadcastToAll({ type: 'log', message: 'No messages found in the file', level: 'error' });
         return;
     }
-    
-    // Create session object
+
     const session = {
         id: sessionId,
         threadID: threadID,
@@ -752,20 +863,21 @@ function startSending(ws, cookiesContent, messageContent, threadID, delay, prefi
         prefix: prefix || '',
         running: true,
         startTime: new Date(),
-        lastActivity: Date.now()
+        lastActivity: Date.now(),
+        timer: null
     };
-    
+
     sessions.set(sessionId, session);
-    
+
     broadcastToAll({ type: 'session', sessionId: sessionId });
     broadcastToAll({ type: 'log', message: `Session started with ID: ${sessionId}`, level: 'success' });
     broadcastToAll({ type: 'log', message: `Loaded ${cookies.length} cookies`, level: 'success' });
     broadcastToAll({ type: 'log', message: `Loaded ${messages.length} messages`, level: 'success' });
     broadcastToAll({ type: 'status', running: true });
-    
+
     updateSessionStats(sessionId);
     updateCookiesStatus(sessionId);
-    
+
     initializeCookies(sessionId);
 }
 
@@ -773,16 +885,95 @@ function startSending(ws, cookiesContent, messageContent, threadID, delay, prefi
 function initializeCookies(sessionId) {
     const session = sessions.get(sessionId);
     if (!session || !session.running) return;
-    
-    let initializedCount = 0;
-    
+
+    let completed = 0;
+    let startedLoop = false;
+
     session.cookies.forEach((cookie, index) => {
         try {
             wiegine.login(cookie.content, {}, (err, api) => {
                 if (err || !api) {
-                    broadcastToSession(sessionId, { type: 'log', message: `Cookie ${index + 1} login failed: ${err?.message || 'Unknown error'}`, level: 'error' });
+                    broadcastToSession(sessionId, {
+                        type: 'log',
+                        message: `Cookie ${index + 1} login failed: ${err?.message || 'Unknown error'}`,
+                        level: 'error'
+                    });
                     cookie.active = false;
                 } else {
                     cookie.api = api;
                     cookie.active = true;
-                    broadcastToSession(sessionId, { type: 'log', message: `Cookie ${index + 1} logged in successfully`, level: 'success' });
+                    broadcastToSession(sessionId, {
+                        type: 'log',
+                        message: `Cookie ${index + 1} logged in successfully`,
+                        level: 'success'
+                    });
+                }
+
+                completed++;
+                updateCookiesStatus(sessionId);
+
+                if (completed === session.cookies.length && !startedLoop && session.running) {
+                    startedLoop = true;
+                    const anyActive = session.cookies.some(c => c.active && c.api);
+                    if (anyActive) {
+                        sendNextMessage(sessionId);
+                    } else {
+                        broadcastToSession(sessionId, {
+                            type: 'log',
+                            message: 'All cookies failed to login. Session stopped.',
+                            level: 'error'
+                        });
+                        stopSession(sessionId);
+                    }
+                }
+            });
+        } catch (e) {
+            broadcastToSession(sessionId, {
+                type: 'log',
+                message: `Cookie ${index + 1} exception: ${e.message}`,
+                level: 'error'
+            });
+            cookie.active = false;
+            completed++;
+            updateCookiesStatus(sessionId);
+        }
+    });
+}
+
+const server = app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+});
+
+wss = new WebSocket.Server({ server });
+
+wss.on('connection', (ws) => {
+    ws.on('message', (rawMessage) => {
+        try {
+            const data = JSON.parse(rawMessage.toString());
+            if (data.type === 'start') {
+                startSending(ws, data.cookiesContent, data.messageContent, data.threadID, data.delay, data.prefix);
+            } else if (data.type === 'stop') {
+                stopSession(data.sessionId);
+            } else if (data.type === 'view_session') {
+                const s = sessions.get(data.sessionId);
+                if (s) {
+                    ws.send(JSON.stringify({
+                        type: 'session_details',
+                        sessionId: s.id,
+                        status: s.running ? 'Running' : 'Stopped',
+                        totalSent: s.totalMessagesSent,
+                        loopCount: s.loopCount,
+                        started: s.startTime.toLocaleTimeString()
+                    }));
+                } else {
+                    ws.send(JSON.stringify({ type: 'log', message: 'Session not found', level: 'error', sessionId: data.sessionId }));
+                }
+            } else if (data.type === 'list_sessions') {
+                const activeCount = Array.from(sessions.values()).filter(s => s.running).length;
+                ws.send(JSON.stringify({ type: 'session_list', count: activeCount }));
+            }
+        } catch (err) {
+            console.error('WebSocket message error:', err);
+        }
+    });
+});
